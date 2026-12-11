@@ -35,9 +35,17 @@
 
 namespace {
 constexpr qint64 MiB=1024*1024, MaxPart=192*MiB, MaxPack=2048*MiB;
+constexpr int MaxPartFiles=4096, MaxPackFiles=32768;
 struct Failure:std::runtime_error {explicit Failure(const QString &s):std::runtime_error(s.toUtf8().constData()){};};
 void require(bool condition,const QString &why){if(!condition)throw Failure(why);}
 bool match(const QString &pattern,const QString &value){return QRegularExpression("\\A(?:"+pattern+")\\z").match(value).hasMatch();}
+bool supportedResourceFile(const QString &name) {
+    static const QRegularExpression characters("\\A[\\p{L}\\p{N}_ ./@!&~,-]+\\z");
+    static const QRegularExpression media(
+        "\\A(?i:icon\\.png|packages/.+\\.(png|jpe?g|webp|gif|mp4|webm|ogg|wav|mp3|atlas|skel|json)|"
+        "image/.+\\.(png|jpe?g|webp|gif)|audio/.+\\.(mp3|ogg|wav)|fonts/.+\\.ttf)\\z");
+    return characters.match(name).hasMatch() && media.match(name).hasMatch();
+}
 qint64 number(const QJsonObject &v,const char *key,qint64 max) {
     const auto value=v.value(QLatin1String(key));const double n=value.toDouble(-1);
     require(value.isDouble()&&std::isfinite(n)&&n>=0&&n<=max&&std::floor(n)==n,"Invalid resource limits");return qint64(n);
@@ -58,9 +66,23 @@ QJsonObject readJson(const QString &path,qint64 limit=65536) {
     require(error.error==QJsonParseError::NoError&&doc.isObject(),"资源清单格式错误");return doc.object();
 }
 void writeJson(const QString &path,const QJsonObject &value) {
-    require(QDir().mkpath(QFileInfo(path).path()),"无法创建资源目录");QSaveFile f(path);
-    require(f.open(QIODevice::WriteOnly),"无法写入资源状态");const auto data=QJsonDocument(value).toJson(QJsonDocument::Compact);
-    require(f.write(data)==data.size()&&f.commit(),"无法保存资源状态");
+    const QFileInfo target(path);
+    require(QDir().mkpath(target.path()), "无法创建资源目录");
+    const auto data = QJsonDocument(value).toJson(QJsonDocument::Compact);
+    for (int attempt = 0; ; ++attempt) {
+        QSaveFile file(path);
+        require(file.open(QIODevice::WriteOnly), "无法写入资源状态");
+        require(file.write(data) == data.size(), "无法写入资源状态");
+        if (file.commit()) return;
+#ifdef Q_OS_WIN
+        // A bridge reader can briefly hold the destination open while Qt renames.
+        if (file.error() == QFileDevice::RenameError && attempt < 4) {
+            QThread::msleep(15 * (attempt + 1));
+            continue;
+        }
+#endif
+        throw Failure(QStringLiteral("无法保存资源状态（%1）：%2").arg(target.fileName(), file.errorString()));
+    }
 }
 QString hash(const QString &file) {
     QFile f(file);require(f.open(QIODevice::ReadOnly),"无法读取缓存");QCryptographicHash digest(QCryptographicHash::Sha256);
@@ -80,14 +102,14 @@ QJsonArray validate(const QJsonObject &catalog) {
         for(const auto &p:parts) {
             const auto part=p.toObject();const auto archive=part["archive"].toString();const auto size=number(part,"bytes",MaxPart);
             require(size>0&&match("[A-Za-z0-9_-]{1,96}\\.zip",archive)&&!archives.contains(archive)&&match("[a-f0-9]{64}",part["sha256"].toString()),"Invalid resource part");archives.insert(archive);
-            bytes+=size;expanded+=number(part,"expandedBytes",256*MiB);files+=number(part,"fileCount",4096);
+            bytes+=size;expanded+=number(part,"expandedBytes",256*MiB);files+=number(part,"fileCount",MaxPartFiles);
         }
-        require(bytes==number(pack,"bytes",MaxPack)&&expanded==number(pack,"expandedBytes",MaxPack)&&files==number(pack,"fileCount",4096),"Resource limits exceeded");
+        require(bytes==number(pack,"bytes",MaxPack)&&expanded==number(pack,"expandedBytes",MaxPack)&&files==number(pack,"fileCount",MaxPackFiles),"Resource limits exceeded");
     }
     return packs;
 }
 struct Job {
-    QString root,bridge,id;QUrl origin;QThread *thread;
+    QString root,bridge,id;QUrl origin;QThread *thread;QString communityRoot;
 #ifndef Q_OS_WIN
     QNetworkAccessManager network{nullptr};
 #endif
@@ -170,13 +192,96 @@ struct Job {
         catch(const Failure &){if(thread->isInterruptionRequested())throw;data=readJson(root+"/card-counter/resource-catalog.json");}
         return validate(data);
     }
+    bool validCommunityPage(const QString &name) const {
+        return match(R"(catalogs/[a-f0-9]{12}-[0-9]{3}\.json)", name);
+    }
+    QJsonObject remoteCommunityJson(const QString &name, qint64 limit) {
+        const auto temp = safe(root, "assets/resource-pack-download/community.download.json");
+        fetch(origin.resolved(QUrl("/community/" + name)), temp, limit);
+        return readJson(temp, limit);
+    }
+    QJsonArray communityPage(const QString &catalogName) {
+        require(validCommunityPage(catalogName), "社区资源目录无效");
+        const auto data = communityRoot.isEmpty()
+            ? remoteCommunityJson(catalogName, 65536) : readJson(safe(communityRoot, catalogName));
+        return validate(data);
+    }
+    QJsonArray remoteCommunityCatalog() {
+        const auto index = remoteCommunityJson("index.json", 2 * MiB);
+        const auto entries = index["packs"].toArray();
+        require(index["schema"].toInt() == 1 && !entries.isEmpty() && entries.size() <= 10000
+            && entries.size() == index["packCount"].toInt(), "社区资源索引无效");
+        QSet<QString> ids;
+        for (const auto &entry : entries) {
+            const auto pack = entry.toObject();
+            const auto key = pack["id"].toString();
+            const auto title = pack["title"].toString();
+            const auto category = pack["category"].toString();
+            const auto version = pack["version"].toString();
+            require(match("community-[a-f0-9]{20}", key) && !ids.contains(key)
+                && validCommunityPage(pack["catalog"].toString()) && !title.isEmpty() && title.size() <= 80
+                && !category.isEmpty() && category.size() <= 80 && !version.isEmpty() && version.size() <= 32
+                && number(pack, "bytes", MaxPack) > 0, "社区资源索引无效");
+            ids.insert(key);
+        }
+        return entries;
+    }
+    QJsonArray communityCatalog() {
+        if (communityRoot.isEmpty()) return remoteCommunityCatalog();
+        const auto index=readJson(safe(communityRoot,"index.json"),256*1024);
+        const auto pages=index["catalogs"].toArray();
+        require(index["schema"].toInt()==1&&!pages.isEmpty()&&pages.size()<=512,"社区资源索引无效");
+        QSet<QString> paths,ids;
+        QJsonArray entries;
+        for(const auto &entry:pages) {
+            cancel();
+            const auto page=entry.toObject();
+            const auto path=page["catalog"].toString();
+            const auto category=page["category"].toString();
+            require(!paths.contains(path)&&!category.isEmpty()&&category.size()<=80,"社区资源索引无效");
+            paths.insert(path);
+            const auto records=communityPage(path);
+            require(records.size()==page["packs"].toInt() && entries.size()+records.size()<=10000,
+                    "社区资源数量与索引不一致");
+            for (const auto &entry:records) {
+                const auto pack=entry.toObject();
+                const auto key=pack["id"].toString();
+                require(match("community-[a-f0-9]{20}",key)&&!ids.contains(key),"社区资源包标识无效");
+                ids.insert(key);
+                entries.append(QJsonObject{{"id",key},{"title",pack["title"]},{"bytes",pack["bytes"]},
+                    {"version",pack["version"]},{"category",category},{"catalog",path}});
+            }
+        }
+        require(entries.size()==index["packCount"].toInt(),"社区资源数量与索引不一致");
+        return entries;
+    }
+    void copyCommunityPart(const QString &name,const QString &partial,qint64 size) {
+        QFile source(safe(communityRoot,"download/"+name));
+        require(source.open(QIODevice::ReadOnly)&&source.size()==size,"社区资源分卷缺失或大小不符");
+        QFile output(partial);
+        require(output.open(QIODevice::ReadWrite),"无法写入下载缓存");
+        qint64 copied=output.size();
+        if(copied>size) {
+            require(output.resize(0),"缓存重置失败");
+            copied=0;
+        }
+        require(source.seek(copied)&&output.seek(copied),"缓存定位失败");
+        QByteArray buffer(1024*1024,Qt::Uninitialized);
+        while(copied<size) {
+            cancel();
+            const auto bytes=source.read(buffer.data(),qMin(qint64(buffer.size()),size-copied));
+            require(bytes>0&&output.write(buffer.constData(),bytes)==bytes,"社区资源读取中断");
+            copied+=bytes;
+            progress("downloading",before+copied);
+        }
+    }
     void extract(const QString &archive,const QString &target,qint64 &remaining,int &count,QSet<QString> &seen) {
-        QZipReader zip(archive);require(zip.isReadable()&&zip.count()<=4096,"Invalid resource archive");
+        QZipReader zip(archive);require(zip.isReadable()&&zip.count()<=MaxPartFiles,"Invalid resource archive");
         for(const auto &file:zip.fileInfoList()) {
             cancel();require(!file.isSymLink,"Linked resource file");if(file.isDir)continue;const auto name=file.filePath;
-            require(file.isFile&&name.size()<=320&&match("[\\p{L}\\p{N}_ ./-]+",name)&&match("(?i:icon\\.png|packages/.+\\.(png|jpe?g|webp|gif|mp4|webm|ogg|wav|mp3|atlas|skel|json))",name)&&!seen.contains(name.toCaseFolded()),"Unsupported resource file");
+            require(file.isFile&&name.size()<=320&&supportedResourceFile(name)&&!seen.contains(name.toCaseFolded()),"Unsupported resource file");
             for(const auto &segment:name.split('/'))require(!segment.isEmpty()&&!segment.startsWith('.'),"Invalid resource path");
-            require(++count<=4096&&file.size>=0&&file.size<=128*MiB&&file.size<=remaining,"Resource extraction limits exceeded");seen.insert(name.toCaseFolded());
+            require(++count<=MaxPackFiles&&file.size>=0&&file.size<=128*MiB&&file.size<=remaining,"Resource extraction limits exceeded");seen.insert(name.toCaseFolded());
             const auto path=safe(target,name);require(QDir().mkpath(QFileInfo(path).path())&&!QFileInfo::exists(path),"Duplicate resource file");
             auto data=zip.fileData(name);bool valid=data.size()==file.size&&crc32(data)==file.crc;
             // Qt's fileInfo decodes UTF-8, but fileData still compares a
@@ -186,7 +291,7 @@ struct Job {
             require(valid&&zip.status()==QZipReader::NoError,"Incomplete resource file: "+name);QFile output(path);require(output.open(QIODevice::WriteOnly|QIODevice::NewOnly)&&output.write(data)==data.size(),"资源展开写入失败");remaining-=data.size();
         }
     }
-    void install(const QJsonObject &pack) {
+    void install(const QJsonObject &pack,bool fromCommunity=false) {
         const auto destination=safe(root,"resource_pak/"+pack["id"].toString());require(QDir().mkpath(QFileInfo(destination).path()),"无法创建资源目录");if(QFileInfo(destination).isDir())return;
         const auto cache=safe(root,"assets/resource-pack-download/cache");require(QDir().mkpath(cache),"无法创建缓存目录");total=number(pack,"bytes",MaxPack);const auto pieces=pack["parts"].toArray();parts=pieces.size();
         qint64 needed=number(pack,"expandedBytes",MaxPack)+64*MiB;
@@ -197,7 +302,11 @@ struct Job {
             ++part;const auto p=value.toObject();const auto key=p["sha256"].toString();const auto size=number(p,"bytes",MaxPart);const auto archive=safe(root,"assets/resource-pack-download/cache/"+key+".zip"),partial=safe(root,"assets/resource-pack-download/cache/"+key+".partial");
             if(QFileInfo::exists(archive)&&(QFileInfo(archive).size()!=size||hash(archive)!=key))require(QFile::remove(archive),"缓存清理失败");
             if(!QFileInfo::exists(archive)) {
-                progress("downloading",before+QFileInfo(partial).size(),true);fetch(origin.resolved(QUrl("/download/"+p["archive"].toString())),partial,size,key);
+                progress("downloading",before+QFileInfo(partial).size(),true);
+                const auto name=p["archive"].toString();
+                if (fromCommunity && !communityRoot.isEmpty()) copyCommunityPart(name, partial, size);
+                else fetch(origin.resolved(QUrl((fromCommunity ? "/community/download/" : "/download/") + name)),
+                    partial, size, key);
                 if(QFileInfo(partial).size()!=size||hash(partial)!=key){QFile::remove(partial);throw Failure("资源校验失败，请重新下载。");}
                 require(QFile::rename(partial,archive),"无法保存缓存");
             }
@@ -217,20 +326,33 @@ struct Job {
         QJsonObject reply{{"id",id},{"operation",operation},{"ok",false}};
         try {
             if(operation=="catalog")reply["packs"]=catalog();
+            else if(operation=="communityCatalog")reply["packs"]=communityCatalog();
             else if(operation=="uninstall"){uninstall(input["pack"].toString());reply["pack"]=input["pack"];}
-            else if(operation=="install"){const auto rows=catalog();QJsonObject pack;for(const auto &v:rows)if(v.toObject()["id"]==input["pack"])pack=v.toObject();require(!pack.isEmpty(),"资源包不可用");install(pack);reply["pack"]=input["pack"];}
+            else if(operation=="install"){
+                const auto page=input["catalog"].toString();
+                const auto rows=page.isEmpty()?catalog():communityPage(page);
+                QJsonObject pack;
+                for(const auto &v:rows)if(v.toObject()["id"]==input["pack"]){pack=v.toObject();break;}
+                require(!pack.isEmpty(),"资源包不可用");
+                if (!page.isEmpty()) require(match("community-[a-f0-9]{20}", pack["id"].toString()),
+                    "社区资源包标识无效");
+                install(pack,!page.isEmpty());
+                reply["pack"]=input["pack"];
+            }
             else throw Failure("Invalid resource operation");reply["ok"]=true;
         }catch(const Failure &error){if(thread->isInterruptionRequested())return;const auto text=QString::fromUtf8(error.what());reply["error"]=text;reply["cancelled"]=text.startsWith("下载已取消");}
         writeJson(bridge+"/reply.json",reply);if(operation=="install")QFile::remove(active);
     }
 };
 }
-ResourcePackService::ResourcePackService(const QString &root,QObject *parent,const QUrl &origin):QThread(parent),m_root(QDir(root).canonicalPath()),m_origin(origin){}
+ResourcePackService::ResourcePackService(const QString &root,QObject *parent,const QUrl &origin,
+    const QString &communityRoot):QThread(parent),m_root(QDir(root).canonicalPath()),m_origin(origin),
+    m_communityRoot(communityRoot.isEmpty()?QString():QDir(communityRoot).canonicalPath()){}
 ResourcePackService::~ResourcePackService(){requestInterruption();wait();}
 void ResourcePackService::run() {
     if(m_root.isEmpty())return;
     while(!isInterruptionRequested()) {
-        try{const auto bridge=safe(m_root,"assets/resource-pack-download");if(QFileInfo::exists(bridge)){Job job{m_root,bridge,{},m_origin,this};job.process();}}
+        try{const auto bridge=safe(m_root,"assets/resource-pack-download");if(QFileInfo::exists(bridge)){Job job{m_root,bridge,{},m_origin,this,m_communityRoot};job.process();}}
         catch(const std::exception &error){qWarning("Resource package request: %s",error.what());}
         for(int i=0;i<4&&!isInterruptionRequested();i++)msleep(100);
     }

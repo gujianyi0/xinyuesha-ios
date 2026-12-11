@@ -9,8 +9,10 @@ Item {
   property string requestId:""
   property string operation:""
   property string installing:""
+  property string installCatalog:""
   property string status:""
   property var packs:[]
+  property var communityPacks:[]
   property double activityAt:0
   property double startedAt:0
   property double progressDone:-1
@@ -18,7 +20,8 @@ Item {
   property bool cancelling:false
   property string queuedAction:""
   property string queuedPack:""
-  readonly property bool mutating: queuedAction!=="" || (requestId!=="" && operation!=="catalog")
+  property string queuedCatalog:""
+  readonly property bool mutating: queuedAction!=="" || (requestId!=="" && !isCatalog(operation))
   signal installed(string pack)
   signal removed(string pack)
   function read(name) {
@@ -27,12 +30,14 @@ Item {
       return JSON.parse(Backend.readFileFromAssets(bridge+name)||"null");
     }catch(_){return null;}
   }
-  function request(action,pack) {
+  function isCatalog(action) { return action === "catalog" || action === "communityCatalog"; }
+  function request(action,pack,catalog) {
+    const page=catalog || "";
     if(requestId) {
       // Metadata refresh must not eat a user's first download/enable action.
       // Cancel the read-only job, then start the mutation after its reply.
-      if(operation==="catalog" && action!=="catalog" && !queuedAction) {
-        queuedAction=action;queuedPack=pack;
+      if(isCatalog(operation) && !isCatalog(action) && !queuedAction) {
+        queuedAction=action;queuedPack=pack;queuedCatalog=page;
         Backend.writeFileToAssets(bridge+"cancel.json",JSON.stringify({id:requestId}));
         status=action==="install"?"正在准备下载…":"正在准备删除…";
         return true;
@@ -40,8 +45,8 @@ Item {
       return false;
     }
     const id=Date.now().toString()+"_"+Math.floor(Math.random()*1000000);
-    operation=action;installing=pack;
-    if(!Backend.writeFileToAssets(bridge+"request.json",JSON.stringify({id:id,operation:action,pack:pack}))) {status="无法写入下载请求";return false;}
+    operation=action;installing=pack;installCatalog=page;
+    if(!Backend.writeFileToAssets(bridge+"request.json",JSON.stringify({id:id,operation:action,pack:pack,catalog:page}))) {status="无法写入下载请求";return false;}
     requestId=id;activityAt=Date.now();startedAt=activityAt;progressDone=-1;progressStage="";cancelling=false;
     status=action==="install"?"正在连接下载服务…":action==="uninstall"?"正在删除…":"正在刷新资源列表，仍可选择资源包…";
     return true;
@@ -59,7 +64,7 @@ Item {
     loadFallback();
     const ack=read("ack.json"),reply=read("reply.json"),pending=read("active.json")||read("request.json");
     if(pending && pending.id && pending.operation==="install") {
-      requestId=pending.id;operation="install";installing=pending.pack||"";activityAt=Date.now();startedAt=activityAt;status="正在恢复资源下载…";
+      requestId=pending.id;operation="install";installing=pending.pack||"";installCatalog=pending.catalog||"";activityAt=Date.now();startedAt=activityAt;status="正在恢复资源下载…";
     }else if(reply && reply.id && reply.ok && reply.operation==="install" && (!ack || ack.id!==reply.id)) {
       requestId=reply.id;operation="install";installing=reply.pack||"";activityAt=Date.now();startedAt=activityAt;
     }
@@ -74,15 +79,16 @@ Item {
       if(reply.ok && operation==="install" && !owner.settingsReady)return;
       if(!reply.ok)status=reply.error||"资源下载失败，请重试";
       else if(operation==="catalog") {packs=reply.packs||[];status="";}
+      else if(operation==="communityCatalog") {communityPacks=reply.packs||[];status="";}
       else if(operation==="install") {
         const enabled=Array.from(Config.enabledResourcePacks||[]);
         if(!enabled.includes(reply.pack)){Config.enabledResourcePacks=[reply.pack].concat(enabled);Config.saveConf();}
         status="";installed(reply.pack);
       }else if(operation==="uninstall"){status="";removed(reply.pack);}
-      const nextAction=queuedAction,nextPack=queuedPack;
+      const nextAction=queuedAction,nextPack=queuedPack,nextCatalog=queuedCatalog;
       Backend.writeFileToAssets(bridge+"ack.json",JSON.stringify({id:reply.id}));requestId="";cancelling=false;
-      queuedAction="";queuedPack="";
-      if(nextAction)request(nextAction,nextPack);
+      queuedAction="";queuedPack="";queuedCatalog="";
+      if(nextAction)request(nextAction,nextPack,nextCatalog);
       return;
     }
     const progress=read("progress.json");
@@ -96,7 +102,7 @@ Item {
       if(operation==="install"){if(!cancelling)cancel();status="下载长时间没有进度，正在停止；随后可重试继续下载。";}
       else {
         status=operation==="catalog" && packs.length?"资源列表更新超时，已保留内置列表；请重新选择资源包。":"请求超时，请刷新重试";
-        requestId="";queuedAction="";queuedPack="";
+        requestId="";queuedAction="";queuedPack="";queuedCatalog="";
       }
     }
   }

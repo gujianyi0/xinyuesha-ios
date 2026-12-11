@@ -19,9 +19,33 @@ Item {
   property var availableView: null
   property var searchField: null
   property var enabledModel: null
-  readonly property var offers: packs.filter(pack =>
-    !managerPage.fullAvailableList.includes(pack.id) && !managerPage.fullEnabledList.includes(pack.id) &&
-    (!searchField || (pack.title + pack.version).toLowerCase().includes(searchField.text.trim().toLowerCase())))
+  property bool showCommunity: false
+  property int communityPage: 0
+  property string communityCategory: ""
+  readonly property int communityPageSize: 12
+  readonly property string keyword: searchField ? searchField.text.trim().toLowerCase() : ""
+  readonly property var categories: ["全部分类", ...Array.from(new Set((client.communityPacks || []).map(pack => pack.category))).sort()]
+  readonly property var installedTitles: {
+    const titles = Object.create(null);
+    for (const pack of (client.communityPacks || []).concat(packs)) titles[pack.id] = pack.title;
+    return titles;
+  }
+  readonly property var matches: {
+    const present = new Set(managerPage.fullAvailableList.concat(managerPage.fullEnabledList));
+    const rows = showCommunity ? (client.communityPacks || []) : packs;
+    return rows.filter(pack => !present.has(pack.id) &&
+      (!showCommunity || !communityCategory || pack.category === communityCategory) &&
+      (!keyword || (pack.title + pack.version).toLowerCase().includes(keyword)));
+  }
+  readonly property int pageCount: Math.max(1, Math.ceil(matches.length / communityPageSize))
+  readonly property var offers: showCommunity
+    ? matches.slice(communityPage * communityPageSize, (communityPage + 1) * communityPageSize) : matches
+  onKeywordChanged: communityPage = 0
+  onPageCountChanged: communityPage = Math.min(communityPage, pageCount - 1)
+  onInstalledTitlesChanged: if (managerPage && "communityPackTitles" in managerPage) {
+    managerPage.communityPackTitles = installedTitles;
+    managerPage.rebuildListModels();
+  }
 
   function attach() {
     const views = [];
@@ -122,7 +146,9 @@ Item {
         item.icon.color = "#e1c98e";
         if (item.text === "撤销更改" || item.text === "Undo Changes") {
           item.text = "刷新";
-          item.clicked.connect(function() { if (!entry.requestId) entry.request("catalog", ""); });
+          item.clicked.connect(function() {
+            if (!entry.requestId) entry.request(entry.showCommunity ? "communityCatalog" : "catalog", "");
+          });
         }
       }
       if (item.children) pending.push(...Array.from(item.children));
@@ -157,10 +183,12 @@ Item {
           source: Cpp.path + "/resource_pak/" + localEntry.name + "/icon.png"
           Layout.preferredWidth: 36
           Layout.preferredHeight: 36
+          sourceSize: Qt.size(72, 72)
+          asynchronous: true
           fillMode: Image.PreserveAspectFit
         }
         Label {
-          text: { const pack = entry.packs.find(p => p.id === localEntry.name); return pack ? pack.title : localEntry.name; }
+          text: entry.installedTitles[localEntry.name] || localEntry.name
           Layout.fillWidth: true
           Layout.minimumWidth: 0
           font.bold: true
@@ -182,7 +210,8 @@ Item {
     ItemDelegate {
       id: enabledEntry
       required property string name
-      required property int index
+      readonly property var enabledOrder: Config.enabledResourcePacks || []
+      readonly property int priority: enabledOrder.indexOf(name)
       width: ListView.view ? ListView.view.width : 0
       height: 64
       contentItem: RowLayout {
@@ -191,10 +220,12 @@ Item {
           source: Cpp.path + "/resource_pak/" + enabledEntry.name + "/icon.png"
           Layout.preferredWidth: 36
           Layout.preferredHeight: 36
+          sourceSize: Qt.size(72, 72)
+          asynchronous: true
           fillMode: Image.PreserveAspectFit
         }
         Label {
-          text: { const pack = entry.packs.find(p => p.id === enabledEntry.name); return pack ? pack.title : enabledEntry.name; }
+          text: entry.installedTitles[enabledEntry.name] || enabledEntry.name
           font.bold: true
           font.pixelSize: 15
           elide: Text.ElideRight
@@ -209,7 +240,7 @@ Item {
           font.pixelSize: 24
           implicitWidth: 48
           implicitHeight: 48
-          enabled: enabledEntry.index > 0
+          enabled: enabledEntry.priority > 0
           onClicked: entry.managerPage.moveEnabledUp(enabledEntry.name)
           onPressAndHold: entry.managerPage.moveEnabledToTop(enabledEntry.name)
         }
@@ -218,7 +249,7 @@ Item {
           font.pixelSize: 24
           implicitWidth: 48
           implicitHeight: 48
-          enabled: enabledEntry.index < entry.managerPage.fullEnabledList.length - 1
+          enabled: enabledEntry.priority >= 0 && enabledEntry.priority < enabledEntry.enabledOrder.length - 1
           onClicked: entry.managerPage.moveEnabledDown(enabledEntry.name)
           onPressAndHold: entry.managerPage.moveEnabledToBottom(enabledEntry.name)
         }
@@ -237,7 +268,7 @@ Item {
     id: availableCount
     Label {
       width: ListView.view ? ListView.view.width : 0
-      text: "本地可用 %1 个 · 可下载 %2 个".arg(entry.availableView ? entry.availableView.count : 0).arg(entry.offers.length)
+      text: "本地可用 %1 个 · %2 个可用".arg(entry.availableView ? entry.availableView.count : 0).arg(entry.matches.length)
       wrapMode: Text.WordWrap
     }
   }
@@ -247,6 +278,52 @@ Item {
     Column {
       width: ListView.view ? ListView.view.width : 0
       spacing: 4
+      RowLayout {
+        width: parent.width
+        TabBar {
+          id: catalogTabs
+          objectName: "resourceCatalogTabs"
+          Layout.fillWidth: true
+          enabled: !entry.client.mutating && !entry.requestId
+          currentIndex: entry.showCommunity ? 1 : 0
+          onCurrentIndexChanged: {
+            entry.showCommunity = currentIndex === 1;
+            entry.communityPage = 0;
+            if (entry.showCommunity && !entry.client.communityPacks.length && !entry.requestId)
+              entry.request("communityCatalog", "");
+          }
+          TabButton { text: "常用资源" }
+          TabButton { text: "社区资源" }
+        }
+      }
+      RowLayout {
+        visible: entry.showCommunity
+        width: parent.width
+        ComboBox {
+          objectName: "communityCategory"
+          Layout.fillWidth: true
+          model: entry.categories
+          onActivated: function(index) {
+            entry.communityCategory = index > 0 ? currentText : "";
+            entry.communityPage = 0;
+          }
+        }
+        ToolButton {
+          objectName: "communityPreviousPage"
+          text: "‹"
+          enabled: entry.communityPage > 0
+          onClicked: --entry.communityPage
+          Accessible.name: "社区资源上一页"
+        }
+        Label { text: "%1 / %2".arg(entry.communityPage + 1).arg(entry.pageCount) }
+        ToolButton {
+          objectName: "communityNextPage"
+          text: "›"
+          enabled: entry.communityPage + 1 < entry.pageCount
+          onClicked: ++entry.communityPage
+          Accessible.name: "社区资源下一页"
+        }
+      }
       Repeater {
         model: entry.offers
         delegate: ItemDelegate {
@@ -263,14 +340,14 @@ Item {
               spacing: 1
               Label { text: modelData.title; font.bold: true; elide: Text.ElideRight; Layout.fillWidth: true }
               Label {
-                text: entry.client.queuedPack === modelData.id ? "正在准备下载…" : entry.installing === modelData.id && entry.operation === "install" && entry.requestId !== "" ? "正在下载并校验…" : modelData.version + " · " + (Number(modelData.bytes)/1048576).toFixed(0) + " MB · 下载并启用"
+                text: entry.client.queuedPack === modelData.id ? "正在准备下载…" : entry.installing === modelData.id && entry.operation === "install" && entry.requestId !== "" ? "正在下载并校验…" : modelData.version + " · " + entry.downloadSize(modelData.bytes) + " · 下载并启用"
                 elide: Text.ElideRight
                 font.pixelSize: 12
                 Layout.fillWidth: true
               }
             }
           }
-          onClicked: { entry.request("install", modelData.id); }
+          onClicked: entry.request("install", modelData.id, modelData.catalog)
         }
       }
       Label {
@@ -288,11 +365,14 @@ Item {
       ToolButton {
         visible: entry.requestId === "" && entry.status !== ""
         text: "重试"
-        onClicked: entry.request(entry.operation==="install"?"install":entry.operation==="uninstall"?"uninstall":"catalog",entry.installing)
+        onClicked: entry.request(entry.operation,entry.installing,entry.client.installCatalog)
       }
     }
   }
-  function request(action,pack){client.request(action,pack);}
+  function downloadSize(bytes) {
+    return bytes < 1048576 ? Math.max(1, Math.ceil(bytes / 1024)) + " KB" : (bytes / 1048576).toFixed(1) + " MB";
+  }
+  function request(action,pack,catalog){client.request(action,pack,catalog);}
   function syncCatalog() {
     const retired=["轻特效v1-20261119-1","轻特效v1-20261119-2","轻特效v1-20261120-3"];
     managerPage.fullAvailableList=managerPage.fullAvailableList.filter(name=>!retired.includes(name));
